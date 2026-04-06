@@ -3,8 +3,25 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from contextlib import asynccontextmanager
+from sqlalchemy import create_engine
+
 from app.api.routes import health, stream
 from app.core.config import Settings
+
+from app.db.models import Base
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Create DB tables on startup."""
+    settings = Settings()
+    connect_args = {}
+    if settings.database_url.startswith("sqlite"):
+        connect_args["check_same_thread"] = False
+    engine = create_engine(settings.database_url, connect_args=connect_args)
+    Base.metadata.create_all(bind=engine)
+    yield
 
 
 def _parse_cors_origins(value: str) -> list[str]:
@@ -26,7 +43,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         Configured FastAPI instance with routers and middleware.
     """
     resolved = settings or Settings()
-    app = FastAPI()
+    app = FastAPI(lifespan=lifespan)
     origins = _parse_cors_origins(resolved.cors_origins)
 
     app.add_middleware(

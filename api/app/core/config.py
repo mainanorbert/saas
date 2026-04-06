@@ -16,3 +16,4 @@ class Settings(BaseSettings):
     openrouter_model: str = "openai/gpt-4o-mini"
     cors_origins: str = "*"
     clerk_jwks_url: str
+    database_url: str = "sqlite:///./daily_usage.db"

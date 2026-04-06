@@ -4,3 +4,4 @@ openai
 python-dotenv
 pydantic-settings
 fastapi-clerk-auth
+sqlalchemy>=2.0

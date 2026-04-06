@@ -92,3 +92,4 @@ Thumbs.db
 dist/
 build/
 EOF
+*.db

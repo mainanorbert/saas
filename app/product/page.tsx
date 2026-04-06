@@ -2,6 +2,7 @@
 
 import { fetchEventSource } from "@microsoft/fetch-event-source";
 import { Protect, PricingTable, UserButton, useAuth } from "@clerk/nextjs";
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import type { Components } from "react-markdown";
 import ReactMarkdown from "react-markdown";
@@ -9,6 +10,17 @@ import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 
 const DEFAULT_API_URL = "http://localhost:8000/api";
+
+/**
+ * Thrown from SSE onopen for failed HTTP responses so the client stops without retries.
+ * onerror rethrows this without logging to avoid noisy console errors for handled cases.
+ */
+class Stream_fatal_error extends Error {
+  constructor(message?: string) {
+    super(message);
+    this.name = "Stream_fatal_error";
+  }
+}
 
 /**
  * Maps markdown elements to styled components for light/dark UI.
@@ -116,13 +128,57 @@ function build_markdown_components(): Components {
 
 const markdown_components = build_markdown_components();
 
+type Idea_quota_error = {
+  kind: "quota";
+  title: string;
+  message: string;
+  upgrade_prompt: string;
+};
+
+type Idea_generic_error = {
+  kind: "generic";
+  text: string;
+};
+
+type Idea_error = Idea_quota_error | Idea_generic_error;
+
+/**
+ * Parses FastAPI JSON error bodies from a failed SSE open response.
+ */
+function parse_fastapi_stream_error(body: string): Idea_quota_error | null {
+  try {
+    const j = JSON.parse(body) as { detail?: unknown };
+    const d = j.detail;
+    if (d && typeof d === "object" && !Array.isArray(d)) {
+      const o = d as Record<string, unknown>;
+      if (o.code === "daily_limit_exceeded") {
+        return {
+          kind: "quota",
+          title: String(o.title ?? "You've reached today's limit"),
+          message: String(
+            o.message ??
+              "Your plan has a daily limit for generations. Try again tomorrow or upgrade.",
+          ),
+          upgrade_prompt: String(
+            o.upgrade_prompt ??
+              "Upgrade to Gold or another paid plan for more daily access.",
+          ),
+        };
+      }
+    }
+  } catch {
+    /* not JSON */
+  }
+  return null;
+}
+
 /**
  * Streams ideas from the FastAPI SSE endpoint after the user starts generation.
  */
 function IdeaGenerator() {
   const { getToken } = useAuth();
   const [idea, setIdea] = useState("");
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [idea_error, setIdeaError] = useState<Idea_error | null>(null);
   const [is_generating, setIsGenerating] = useState(false);
   const abort_ref = useRef<AbortController | null>(null);
 
@@ -140,14 +196,14 @@ function IdeaGenerator() {
     const abort = new AbortController();
     abort_ref.current = abort;
 
-    setErrorMessage(null);
+    setIdeaError(null);
     setIdea("");
     setIsGenerating(true);
 
     let buffer = "";
     const jwt = await getToken();
     if (!jwt) {
-      setErrorMessage("Authentication required");
+      setIdeaError({ kind: "generic", text: "Authentication required" });
       setIsGenerating(false);
       return;
     }
@@ -160,11 +216,19 @@ function IdeaGenerator() {
         headers: { Authorization: `Bearer ${jwt}` },
         async onopen(response) {
           if (response.ok) return;
-          const detail = await response.text().catch(() => "");
-          setErrorMessage(
-            detail || `Request failed (${response.status} ${response.statusText})`,
-          );
-          throw new Error(String(response.status));
+          const body = await response.text().catch(() => "");
+          const quota = parse_fastapi_stream_error(body);
+          if (quota) {
+            setIdeaError(quota);
+          } else {
+            setIdeaError({
+              kind: "generic",
+              text:
+                body.trim() ||
+                `Request failed (${response.status} ${response.statusText})`,
+            });
+          }
+          throw new Stream_fatal_error(String(response.status));
         },
         onmessage(ev) {
           if (!ev.data) return;
@@ -176,14 +240,21 @@ function IdeaGenerator() {
           setIdea(buffer);
         },
         onerror(err) {
+          if (err instanceof Stream_fatal_error) {
+            throw err;
+          }
           console.error("SSE error:", err);
           throw err;
         },
       });
     } catch (e) {
       if ((e as Error).name === "AbortError") return;
-      setErrorMessage(
-        (prev) => prev ?? "Stream interrupted. Refresh the page to try again.",
+      if (e instanceof Stream_fatal_error) return;
+      setIdeaError((prev) =>
+        prev ?? {
+          kind: "generic",
+          text: "Stream interrupted. Refresh the page to try again.",
+        },
       );
     } finally {
       setIsGenerating(false);
@@ -203,9 +274,32 @@ function IdeaGenerator() {
 
       <div className="mx-auto max-w-3xl">
         <div className="rounded-2xl bg-white/95 p-8 shadow-xl backdrop-blur-lg dark:bg-gray-800/95">
-          {errorMessage ? (
+          {idea_error?.kind === "quota" ? (
+            <div className="space-y-4 rounded-xl border border-amber-200 bg-amber-50/90 p-6 text-left dark:border-amber-900/60 dark:bg-amber-950/40">
+              <h2 className="text-xl font-semibold text-amber-950 dark:text-amber-100">
+                {idea_error.title}
+              </h2>
+              <p className="leading-relaxed text-amber-900/90 dark:text-amber-100/90">
+                {idea_error.message}
+              </p>
+              <p className="text-sm leading-relaxed text-amber-800/85 dark:text-amber-200/80">
+                {idea_error.upgrade_prompt}
+              </p>
+              <div className="flex flex-wrap gap-3 pt-2">
+                <Link
+                  href="/"
+                  className="inline-flex items-center justify-center rounded-lg bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400"
+                >
+                  View plans & pricing
+                </Link>
+                <p className="self-center text-xs text-amber-800/80 dark:text-amber-300/80">
+                  Or open your profile → Manage account to change your subscription.
+                </p>
+              </div>
+            </div>
+          ) : idea_error?.kind === "generic" ? (
             <p className="py-8 text-center text-lg text-red-600 dark:text-red-400">
-              {errorMessage}
+              {idea_error.text}
             </p>
           ) : is_generating && idea === "" ? (
             <div className="flex items-center justify-center py-12">
@@ -266,7 +360,7 @@ export default function Product() {
       </div>
 
       <Protect
-        plan="gold_subscription"
+        plan="silver_subscription"
         fallback={
           <div className="container mx-auto px-4 py-12">
             <header className="mb-12 text-center">
